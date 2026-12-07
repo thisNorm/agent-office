@@ -1,24 +1,54 @@
 const http = require("http");
 const { spawn } = require("child_process");
+const { createHash, timingSafeEqual } = require("crypto");
+const { constants, realpathSync, statSync } = require("fs");
 const fs = require("fs/promises");
 const path = require("path");
 
+const HOST = "127.0.0.1";
+const PORT = 7002;
 const OLLAMA_CHAT    = "http://127.0.0.1:11434/api/chat";
 const DEFAULT_MODEL = process.env.AGENT_OFFICE_MODEL || "hermes3";
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TERMINAL_OUTPUT = 24 * 1024;
 const TERMINAL_TIMEOUT_MS = 30_000;
 
-const CORS = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type" };
+const CORS = { "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Authorization, Content-Type" };
 const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/;
 
-const defaultAllowedRoot = process.cwd();
-const ALLOW_ALL = (process.env.AGENT_OFFICE_ALLOW_ALL_ROOTS || "1") === "1";
-const ALLOWED_ROOTS = ALLOW_ALL
-  ? [process.platform === "win32" ? "C:\\" : "/"]
-  : (process.env.AGENT_OFFICE_ALLOWED_ROOTS || defaultAllowedRoot)
+const {
+  AGENT_OFFICE_FILE_TOKEN: fileToken,
+  AGENT_OFFICE_TERMINAL_TOKEN: terminalToken,
+} = process.env;
+const terminalEnv = Object.fromEntries(Object.entries(process.env).filter(
+  ([name]) => !/^AGENT_OFFICE_(FILE|TERMINAL)_TOKEN$/i.test(name),
+));
+const TOKEN_RE = /^[A-Za-z0-9_-]{32,}$/;
+if ((fileToken && !TOKEN_RE.test(fileToken)) || (terminalToken && !TOKEN_RE.test(terminalToken))) {
+  throw new Error("AgentOffice tokens must be at least 32 URL-safe characters");
+}
+if (fileToken && fileToken === terminalToken) {
+  throw new Error("AgentOffice requires distinct file and terminal tokens");
+}
+
+const ALLOWED_ROOTS = [...new Set((process.env.AGENT_OFFICE_ALLOWED_ROOTS || "")
   .split(path.delimiter)
-  .map((root) => path.resolve(root.trim() || defaultAllowedRoot));
+  .map((root) => root.trim())
+  .filter(Boolean)
+  .map((root) => {
+    const resolved = realpathSync.native(path.resolve(root));
+    if (resolved === path.parse(resolved).root || !statSync(resolved).isDirectory()) {
+      throw new Error("AGENT_OFFICE_ALLOWED_ROOTS must contain workspace directories");
+    }
+    return resolved;
+  }))];
+if ((fileToken || terminalToken) && ALLOWED_ROOTS.length === 0) {
+  throw new Error("Set AGENT_OFFICE_ALLOWED_ROOTS to enable files or terminal access");
+}
+
+const digestToken = (token) => createHash("sha256").update(token).digest();
+const FILE_TOKEN_DIGEST = fileToken && digestToken(fileToken);
+const TERMINAL_TOKEN_DIGEST = terminalToken && digestToken(terminalToken);
 const HAN_CHARACTER_RE = /[\u3400-\u4dbf\u4e00-\u9fff]/;
 const BLOCKED_COMMAND_RE = /\b(format|shutdown|restart-computer)\b|rm\s+-rf|remove-item\s+[^|;&]*-recurse|del\s+\/[fsq]/i;
 
@@ -107,6 +137,18 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+function authorize(req, res, tokenDigest) {
+  res.setHeader("Cache-Control", "no-store");
+  const [scheme, token, extra] = (req.headers.authorization || "").split(" ");
+  if (tokenDigest && scheme.toLowerCase() === "bearer" && TOKEN_RE.test(token || "")
+      && extra === undefined && timingSafeEqual(digestToken(token), tokenDigest)) {
+    return true;
+  }
+  res.setHeader("WWW-Authenticate", "Bearer");
+  sendJson(res, 401, { error: "valid bearer token required" });
+  return false;
+}
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -118,23 +160,29 @@ function readBody(req) {
   });
 }
 
-function isInsideRoot(candidate, root) {
-  const normalizedCandidate = path.resolve(candidate).toLowerCase();
-  const normalizedRoot = path.resolve(root).toLowerCase();
-  const rootWithSeparator = normalizedRoot.endsWith(path.sep) ? normalizedRoot : normalizedRoot + path.sep;
-  return normalizedCandidate === normalizedRoot || normalizedCandidate.startsWith(rootWithSeparator);
+function forbiddenPath() {
+  const error = new Error("path is outside allowed roots");
+  error.statusCode = 403;
+  return error;
 }
 
-function resolveAllowedPath(inputPath = "") {
-  const target = path.isAbsolute(inputPath)
-    ? path.resolve(inputPath)
-    : path.resolve(ALLOWED_ROOTS[0], inputPath || ".");
-  if (!ALLOWED_ROOTS.some((root) => isInsideRoot(target, root))) {
-    const error = new Error("path is outside allowed roots");
-    error.statusCode = 403;
-    throw error;
+async function resolveAllowedPath(inputPath) {
+  const target = path.resolve(ALLOWED_ROOTS[0], inputPath);
+  if (process.platform === "win32" && target.slice(path.parse(target).root.length).includes(":")) {
+    throw forbiddenPath();
   }
-  return target;
+  const roots = ALLOWED_ROOTS.filter((root) => {
+    const relative = path.relative(root, target);
+    return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+  });
+  if (roots.length === 0) throw forbiddenPath();
+
+  const resolved = await fs.realpath(target);
+  // Compare the canonical spelling so case-sensitive Windows directories are also confined.
+  if (!roots.some((root) => resolved === root || resolved.startsWith(root + path.sep))) {
+    throw forbiddenPath();
+  }
+  return resolved;
 }
 
 async function handleFiles(req, res, url) {
@@ -145,25 +193,31 @@ async function handleFiles(req, res, url) {
     }
 
     if (url.pathname === "/api/files/list" && req.method === "GET") {
-      const target = resolveAllowedPath(url.searchParams.get("path") || ".");
-      const stat = await fs.stat(target);
+      const target = await resolveAllowedPath(url.searchParams.get("path") || ".");
+      const stat = await fs.lstat(target);
       if (!stat.isDirectory()) {
         sendJson(res, 400, { error: "path is not a directory" });
         return true;
       }
 
       const entries = await fs.readdir(target, { withFileTypes: true });
-      const items = await Promise.all(entries.map(async (entry) => {
+      const items = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory() && !entry.isFile()) continue;
         const itemPath = path.join(target, entry.name);
-        const itemStat = await fs.stat(itemPath);
-        return {
+        const itemStat = await fs.lstat(itemPath).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+        if (!itemStat || (!itemStat.isDirectory() && !itemStat.isFile())) continue;
+        items.push({
           name: entry.name,
           path: itemPath,
-          type: entry.isDirectory() ? "directory" : "file",
+          type: itemStat.isDirectory() ? "directory" : "file",
           size: itemStat.size,
           modifiedAt: itemStat.mtime.toISOString(),
-        };
-      }));
+        });
+      }
 
       sendJson(res, 200, {
         path: target,
@@ -173,27 +227,58 @@ async function handleFiles(req, res, url) {
     }
 
     if (url.pathname === "/api/files/read" && req.method === "GET") {
-      const target = resolveAllowedPath(url.searchParams.get("path") || "");
-      const stat = await fs.stat(target);
-      if (!stat.isFile()) {
+      const target = await resolveAllowedPath(url.searchParams.get("path") || ".");
+      const beforeOpen = await fs.lstat(target);
+      if (!beforeOpen.isFile()) {
         sendJson(res, 400, { error: "path is not a file" });
         return true;
       }
-      if (stat.size > MAX_FILE_BYTES) {
-        sendJson(res, 413, { error: "file is too large", maxBytes: MAX_FILE_BYTES, size: stat.size });
-        return true;
-      }
 
-      sendJson(res, 200, {
-        path: target,
-        size: stat.size,
-        modifiedAt: stat.mtime.toISOString(),
-        content: await fs.readFile(target, "utf8"),
-      });
+      const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+      const file = await fs.open(target, flags);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.dev !== beforeOpen.dev || stat.ino !== beforeOpen.ino
+            || await resolveAllowedPath(target) !== target) {
+          throw forbiddenPath();
+        }
+        if (stat.size > MAX_FILE_BYTES) {
+          sendJson(res, 413, { error: "file is too large", maxBytes: MAX_FILE_BYTES, size: stat.size });
+          return true;
+        }
+
+        const chunks = [];
+        for await (const chunk of file.createReadStream({ end: MAX_FILE_BYTES, autoClose: false })) {
+          chunks.push(chunk);
+        }
+        const content = Buffer.concat(chunks);
+        if (content.length > MAX_FILE_BYTES) {
+          sendJson(res, 413, { error: "file is too large", maxBytes: MAX_FILE_BYTES, size: content.length });
+          return true;
+        }
+
+        sendJson(res, 200, {
+          path: target,
+          size: content.length,
+          modifiedAt: stat.mtime.toISOString(),
+          content: content.toString("utf8"),
+        });
+      } finally {
+        await file.close();
+      }
       return true;
     }
   } catch (e) {
-    sendJson(res, e.statusCode || 500, { error: String(e?.message ?? e) });
+    if (res.headersSent) return true;
+    if (e.statusCode === 403 || e.code === "ELOOP") {
+      sendJson(res, 403, { error: "path is outside allowed roots" });
+    } else if (e.code === "ENOENT" || e.code === "ENOTDIR") {
+      sendJson(res, 404, { error: "path does not exist" });
+    } else if (e.code === "ERR_INVALID_ARG_VALUE") {
+      sendJson(res, 400, { error: "invalid path" });
+    } else {
+      sendJson(res, 500, { error: "file operation failed" });
+    }
     return true;
   }
 
@@ -213,13 +298,13 @@ async function handleTerminal(req, res, url) {
       return true;
     }
 
-    const workingDirectory = resolveAllowedPath(String(cwd));
+    const workingDirectory = await resolveAllowedPath(String(cwd));
     const shell = process.platform === "win32" ? "powershell.exe" : "sh";
     const args = process.platform === "win32"
       ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command]
       : ["-lc", command];
 
-    const child = spawn(shell, args, { cwd: workingDirectory, windowsHide: true });
+    const child = spawn(shell, args, { cwd: workingDirectory, env: terminalEnv, windowsHide: true });
     let stdout = "";
     let stderr = "";
     const trim = (value) => value.length > MAX_TERMINAL_OUTPUT ? value.slice(-MAX_TERMINAL_OUTPUT) : value;
@@ -242,11 +327,25 @@ async function handleTerminal(req, res, url) {
 }
 
 http.createServer(async (req, res) => {
+  if (req.headers.host !== `${HOST}:${PORT}` && req.headers.host !== `localhost:${PORT}`) {
+    sendJson(res, 403, { error: "local host required" });
+    return;
+  }
   setCors(req, res);
   if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-  const url = new URL(req.url || "/", "http://127.0.0.1:7002");
-  if (url.pathname.startsWith("/api/files/") && await handleFiles(req, res, url)) return;
-  if (url.pathname.startsWith("/api/terminal/") && await handleTerminal(req, res, url)) return;
+  let url;
+  try {
+    url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+  } catch {
+    sendJson(res, 400, { error: "invalid request URL" });
+    return;
+  }
+  if (url.pathname.startsWith("/api/files/")) {
+    if (!authorize(req, res, FILE_TOKEN_DIGEST) || await handleFiles(req, res, url)) return;
+  }
+  if (url.pathname.startsWith("/api/terminal/")) {
+    if (!authorize(req, res, TERMINAL_TOKEN_DIGEST) || await handleTerminal(req, res, url)) return;
+  }
   if (req.method !== "POST" || url.pathname !== "/api/chat") {
     sendJson(res, 404, { error: "not found" }); return;
   }
@@ -281,4 +380,4 @@ http.createServer(async (req, res) => {
   } catch (e) {
     sendJson(res, 500, { error: String(e?.message ?? e) });
   }
-}).listen(7002, () => console.log("ollama proxy :7002"));
+}).listen(PORT, HOST, () => console.log(`ollama proxy http://${HOST}:${PORT}`));
